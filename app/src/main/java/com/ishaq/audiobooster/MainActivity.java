@@ -56,7 +56,7 @@ public class MainActivity extends Activity {
 
     private void updateUI(boolean active) {
         if (active) {
-            tvStatus.setText("Status: ON (Mode YouTube / Movie Active)");
+            tvStatus.setText("Status: ON [" + AudioBoosterService.activeEngine + "]");
             tvStatus.setTextColor(Color.parseColor("#FF4500"));
             btnToggle.setText("MATIKAN (OFF)");
             btnToggle.setBackgroundColor(Color.parseColor("#FF4500"));

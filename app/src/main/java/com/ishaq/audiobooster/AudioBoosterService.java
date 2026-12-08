@@ -9,6 +9,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.media.audiofx.DynamicsProcessing;
+import android.media.audiofx.Equalizer;
 import android.media.audiofx.LoudnessEnhancer;
 import android.os.Build;
 import android.os.IBinder;
@@ -16,9 +17,11 @@ import android.os.IBinder;
 public class AudioBoosterService extends Service {
 
     public static boolean isRunning = false;
+    public static String activeEngine = "OFF";
 
     private DynamicsProcessing dynamicsProcessing;
     private LoudnessEnhancer fallbackEnhancer;
+    private Equalizer fallbackEqualizer;
     private AudioTrack silentTriggerTrack;
     private static final String CHANNEL_ID = "AudioBoosterChannel";
 
@@ -26,39 +29,40 @@ public class AudioBoosterService extends Service {
     public void onCreate() {
         super.onCreate();
         isRunning = true;
-        startForegroundNotification();
-        enableGlobalLoudnessBoost();
         triggerVendorMovieGameProfile();
+        enableGlobalLoudnessBoost();
+        startForegroundNotification();
     }
 
     private void enableGlobalLoudnessBoost() {
+        // 1. Coba mesin utama: DynamicsProcessing (Kompresor Dialog Anime + Limiter)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 DynamicsProcessing.Config.Builder builder = new DynamicsProcessing.Config.Builder(
                         DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                        1,      // 1 channel group (Stereo)
+                        1,
                         false, 0,
-                        true, 3, // 3-Band Multi-Band Compressor (Low, Mid, High)
+                        true, 3,
                         false, 0,
-                        true     // Brickwall Limiter aktif
+                        true
                 );
 
                 DynamicsProcessing.Config config = builder.build();
                 dynamicsProcessing = new DynamicsProcessing(Integer.MAX_VALUE, 0, config);
 
-                // Angkat gain dasar +7.5 dB agar suara anime setara YouTube
-                dynamicsProcessing.setInputGainAllChannelsTo(7.5f);
+                // Angkat input gain ke +12 dB agar anime setara YouTube
+                dynamicsProcessing.setInputGainAllChannelsTo(12.0f);
 
-                // Band 0 = Bass, Band 1 = Vokal Dialog, Band 2 = Treble
-                float[] thresholds = {-20.0f, -22.0f, -20.0f};
-                float[] ratios     = {3.0f,   3.5f,   2.5f};
-                float[] postGains  = {4.0f,   4.5f,   3.0f};
+                // Threshold diturunkan ke -30 dB agar dialog pelan anime ikut terangkat
+                float[] thresholds = {-26.0f, -30.0f, -26.0f};
+                float[] ratios     = {3.5f,   4.0f,   3.0f};
+                float[] postGains  = {5.0f,   6.5f,   4.5f};
 
                 for (int band = 0; band < 3; band++) {
                     DynamicsProcessing.MbcBand mbcBand = config.getMbcBandByChannelIndex(0, band);
                     mbcBand.setEnabled(true);
-                    mbcBand.setAttackTime(5.0f);
-                    mbcBand.setReleaseTime(80.0f);
+                    mbcBand.setAttackTime(3.0f);
+                    mbcBand.setReleaseTime(70.0f);
                     mbcBand.setThreshold(thresholds[band]);
                     mbcBand.setRatio(ratios[band]);
                     mbcBand.setKneeWidth(6.0f);
@@ -66,30 +70,55 @@ public class AudioBoosterService extends Service {
                     dynamicsProcessing.setMbcBandAllChannelsTo(band, mbcBand);
                 }
 
-                // Tahan puncak suara di -0.3 dBFS supaya speaker mono gak sember
+                // Brickwall Limiter di -0.2 dBFS (mentok keras tapi aman dari pecah)
                 DynamicsProcessing.Limiter limiter = config.getLimiterByChannelIndex(0);
                 limiter.setEnabled(true);
                 limiter.setAttackTime(1.0f);
-                limiter.setReleaseTime(40.0f);
-                limiter.setRatio(10.0f);
-                limiter.setThreshold(-0.3f);
+                limiter.setReleaseTime(35.0f);
+                limiter.setRatio(12.0f);
+                limiter.setThreshold(-0.2f);
                 limiter.setPostGain(0.0f);
                 dynamicsProcessing.setLimiterAllChannelsTo(limiter);
 
                 dynamicsProcessing.setEnabled(true);
-                return;
+                if (dynamicsProcessing.getEnabled()) {
+                    activeEngine = "DP Ultra (+12dB + Limiter)";
+                    return;
+                }
             } catch (Exception ignored) {
-                // Lanjut ke fallback jika ROM vendor membatasi DynamicsProcessing global
+                if (dynamicsProcessing != null) {
+                    dynamicsProcessing.release();
+                    dynamicsProcessing = null;
+                }
             }
         }
 
-        // Fallback universal: LoudnessEnhancer pada Global Mix (Session 0)
+        // 2. Fallback: LoudnessEnhancer + Equalizer Vocal Boost pada Session 0
+        boolean fallbackOk = false;
         try {
             fallbackEnhancer = new LoudnessEnhancer(0);
-            fallbackEnhancer.setTargetGain(750); // +7.5 dB (750 millibels)
+            fallbackEnhancer.setTargetGain(1200); // +12 dB
             fallbackEnhancer.setEnabled(true);
-        } catch (Exception e) {
-            e.printStackTrace();
+            if (fallbackEnhancer.getEnabled()) fallbackOk = true;
+        } catch (Exception ignored) {}
+
+        try {
+            fallbackEqualizer = new Equalizer(Integer.MAX_VALUE, 0);
+            short bands = fallbackEqualizer.getNumberOfBands();
+            short maxLevel = fallbackEqualizer.getBandLevelRange()[1];
+            // Angkat semua band sekitar 65% dari batas maksimal EQ (+6 sampai +9 dB)
+            short boost = (short) (maxLevel * 0.65);
+            for (short i = 0; i < bands; i++) {
+                fallbackEqualizer.setBandLevel(i, boost);
+            }
+            fallbackEqualizer.setEnabled(true);
+            if (fallbackEqualizer.getEnabled()) fallbackOk = true;
+        } catch (Exception ignored) {}
+
+        if (fallbackOk) {
+            activeEngine = "Loudness + EQ Boost";
+        } else {
+            activeEngine = "Game DSP Profile Only";
         }
     }
 
@@ -137,8 +166,8 @@ public class AudioBoosterService extends Service {
         }
 
         Notification notification = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("DSP Audio Booster Aktif")
-                .setContentText("Suara global dikunci ke mode Movie/YouTube")
+                .setContentTitle("DSP Booster: " + activeEngine)
+                .setContentText("Audio anime dikunci setara YouTube")
                 .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
                 .build();
 
@@ -148,6 +177,7 @@ public class AudioBoosterService extends Service {
     @Override
     public void onDestroy() {
         isRunning = false;
+        activeEngine = "OFF";
         if (dynamicsProcessing != null) {
             dynamicsProcessing.setEnabled(false);
             dynamicsProcessing.release();
@@ -155,6 +185,10 @@ public class AudioBoosterService extends Service {
         if (fallbackEnhancer != null) {
             fallbackEnhancer.setEnabled(false);
             fallbackEnhancer.release();
+        }
+        if (fallbackEqualizer != null) {
+            fallbackEqualizer.setEnabled(false);
+            fallbackEqualizer.release();
         }
         if (silentTriggerTrack != null) {
             silentTriggerTrack.stop();
